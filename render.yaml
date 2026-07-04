@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: cricksy-game-room
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: node index.js
+    healthCheckPath: /health
+    envVars:
+      - key: APP_DOMAIN
+        value: flickcricket.web.app
+      - key: GAME_NAME
+        value: Cricksy
+      - key: ANDROID_PACKAGE
+        value: com.flickcricket.app
+      - key: IOS_BUNDLE_ID
+        value: com.flickcricket.app
+      - key: NODE_VERSION
+        value: 20
