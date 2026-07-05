@@ -99,8 +99,16 @@ function publicTeamFromPlayer(player) {
   };
 }
 
+function determineFirstBattingPlayerId(room) {
+  const hash = crypto
+    .createHash("sha256")
+    .update(`${room.roomId}:${room.hostId}:${room.guestId || ""}`)
+    .digest();
+  return hash[0] % 2 === 0 ? room.hostId : room.guestId;
+}
+
 function publicRoomState(room) {
-  return {
+  const state = {
     roomId: room.roomId,
     hostId: room.hostId,
     guestId: room.guestId,
@@ -113,6 +121,12 @@ function publicRoomState(room) {
     hostTeam: publicTeamFromPlayer(room.host),
     guestTeam: publicTeamFromPlayer(room.guest)
   };
+
+  if (room.status === "playing" && room.firstBattingPlayerId) {
+    state.firstBattingPlayerId = room.firstBattingPlayerId;
+  }
+
+  return state;
 }
 
 function clearDisconnectTimer(player) {
@@ -318,6 +332,9 @@ function detachSocket(room, socketId, onGraceExpired) {
 function markPlaying(room) {
   room.status = "playing";
   room.playingStartedAt = Date.now();
+  if (!room.firstBattingPlayerId && room.guestId) {
+    room.firstBattingPlayerId = determineFirstBattingPlayerId(room);
+  }
 }
 
 function getPlayerById(room, playerId) {
