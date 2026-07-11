@@ -159,10 +159,19 @@ function scheduleRoomCleanup(code, onClose) {
     const idle = Date.now() - room.createdAt > config.ROOM_TTL_MS;
     const abandoned =
       !room.host.connected && (!room.guest || !room.guest.connected) && room.status !== "playing";
-    if (idle || abandoned) {
+    const activeMatch =
+      room.status === "playing" &&
+      (room.host.connected || isGuestReady(room)) &&
+      Date.now() - (room.playingStartedAt ?? room.createdAt) < 6 * 60 * 60 * 1000;
+
+    if ((idle && !activeMatch) || abandoned) {
       deleteRoom(code);
       onClose?.(code, "expired");
+      return;
     }
+
+    // A live match is still running — check again after another TTL window.
+    scheduleRoomCleanup(code, onClose);
   }, config.ROOM_TTL_MS);
 }
 
@@ -255,6 +264,12 @@ function joinRoom(code, guestId, guestName, options = {}) {
     return { ok: false, error: "ROOM_NOT_FOUND", message: "Room not found or has expired." };
   }
 
+  // The host re-entering their own code (e.g. after an app restart) is a
+  // rejoin, never a "room full" rejection.
+  if (room.hostId === guestId) {
+    return { ok: true, room, rejoin: true };
+  }
+
   const guestTeam = normalizeTeam(options.team);
 
   if (room.tournamentId && guestTeam && room.host.team && guestTeam.id === room.host.team.id) {
@@ -320,11 +335,14 @@ function detachSocket(room, socketId, onGraceExpired) {
   player.socketId = null;
   player.connected = false;
 
+  const graceMs =
+    room.status === "playing" ? config.MATCH_RECONNECT_GRACE_MS : config.RECONNECT_GRACE_MS;
+
   clearDisconnectTimer(player);
   player.disconnectTimer = setTimeout(() => {
     player.disconnectTimer = null;
     onGraceExpired(room, player);
-  }, config.RECONNECT_GRACE_MS);
+  }, graceMs);
 
   return player;
 }

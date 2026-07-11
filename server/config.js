@@ -15,6 +15,8 @@ module.exports = {
   IOS_BUNDLE_ID: process.env.IOS_BUNDLE_ID || "com.flickcricket.app",
   IOS_APP_STORE_ID: process.env.IOS_APP_STORE_ID || "REPLACE_WITH_APP_STORE_ID",
   RECONNECT_GRACE_MS: Number(process.env.RECONNECT_GRACE_MS) || 10_000,
+  /** Longer grace while a match is in progress so brief drops don't forfeit. */
+  MATCH_RECONNECT_GRACE_MS: Number(process.env.MATCH_RECONNECT_GRACE_MS) || 45_000,
   ROOM_CODE_LENGTH: 6,
   ROOM_TTL_MS: Number(process.env.ROOM_TTL_MS) || 30 * 60 * 1000,
   /** Max wait in tournament queue before matching a system player. */

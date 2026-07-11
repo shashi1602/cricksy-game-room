@@ -23,6 +23,7 @@ const {
   detachQueueSocket,
   setSystemMatchCallback
 } = require("./tournamentQueue");
+const matchEngine = require("./matchEngine");
 
 const app = express();
 const server = http.createServer(app);
@@ -33,6 +34,8 @@ const io = new Server(server, {
     methods: ["GET", "POST"]
   }
 });
+
+matchEngine.initMatchEngine(io);
 
 app.use(cors());
 app.use(express.json());
@@ -74,6 +77,7 @@ function joinUrl(code) {
 function scheduleRoomForMatch(room) {
   scheduleRoomCleanup(room.roomId, (code, reason) => {
     io.to(code).emit("room:closed", { roomId: code, reason });
+    matchEngine.deleteMatch(code);
     deleteRoom(code);
   });
 }
@@ -98,9 +102,17 @@ function emitRoomReadyIfReady(room) {
     return;
   }
 
+  const alreadyPlaying = room.status === "playing";
   markPlaying(room);
   emitRoomState(room);
   io.to(room.roomId).emit("room:ready", publicRoomState(room));
+
+  // Create the single authoritative match for this room (idempotent) and
+  // push the initial snapshot so both clients render from the same state.
+  if (!alreadyPlaying || !matchEngine.getMatch(room.roomId)) {
+    matchEngine.ensureMatch(room);
+  }
+  matchEngine.broadcastState(room.roomId);
 }
 
 function isAndroid(userAgent) {
@@ -267,10 +279,7 @@ app.post("/api/rooms", (req, res) => {
   }
 
   const room = createRoom(hostId, hostName, { tournamentId, team });
-  scheduleRoomCleanup(room.roomId, (code, reason) => {
-    io.to(code).emit("room:closed", { roomId: code, reason });
-    deleteRoom(code);
-  });
+  scheduleRoomForMatch(room);
 
   res.status(201).json({
     ...publicRoomState(room),
@@ -375,7 +384,12 @@ app.delete("/api/tournaments/:tournamentId/queue/:playerId", (req, res) => {
 });
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, domain: config.APP_DOMAIN });
+  res.json({
+    ok: true,
+    domain: config.APP_DOMAIN,
+    matchEngine: true,
+    protocol: 2
+  });
 });
 
 /** ── Socket.io authoritative room state ───────────────────────────────────── */
@@ -391,6 +405,11 @@ function handleGraceExpired(room, player) {
     playerName: player.name,
     permanent: true
   });
+
+  // If a match is in progress the remaining player wins by forfeit; the
+  // finished snapshot is broadcast before the room closes.
+  matchEngine.forfeitMatch(code, player.id);
+  matchEngine.deleteMatch(code);
 
   deleteRoom(code);
   io.to(code).emit("room:closed", { roomId: code, reason: "player_left" });
@@ -527,6 +546,94 @@ io.on("connection", (socket) => {
     emitRoomReadyIfReady(room);
 
     ack?.({ ok: true, ...publicRoomState(room), role: attach.role });
+
+    // Rejoin mid-match: resume the paused match and sync the latest
+    // snapshot directly to this socket so the client restores the exact ball.
+    if (matchEngine.getMatch(code)) {
+      matchEngine.handlePlayerReconnected(code, playerId);
+      matchEngine.emitStateToSocket(code, socket);
+    }
+  });
+
+  /** Client finished the pre-match briefing (toss banner) and is ready for ball 1. */
+  socket.on("match:ready", (payload, ack) => {
+    const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
+    const playerId = String(payload?.playerId || socket.data.playerId || "").trim();
+
+    if (!code || !playerId) {
+      ack?.({ ok: false, error: "INVALID_PAYLOAD" });
+      return;
+    }
+
+    ack?.(matchEngine.markClientReady(code, playerId));
+  });
+
+  /** Player submits their run for the current ball. Atomic and idempotent. */
+  socket.on("match:move", (payload, ack) => {
+    const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
+    const playerId = String(payload?.playerId || socket.data.playerId || "").trim();
+    const ballId = String(payload?.ballId || "").trim();
+    const move = payload?.move;
+
+    if (!code || !playerId || !ballId) {
+      ack?.({ ok: false, error: "INVALID_PAYLOAD", message: "roomCode, playerId and ballId are required." });
+      return;
+    }
+
+    ack?.(matchEngine.submitMove(code, playerId, ballId, move));
+  });
+
+  /** Explicit resync request (app foregrounded, listener re-attached, etc.). */
+  socket.on("match:sync", (payload, ack) => {
+    const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
+    if (!code || !matchEngine.getMatch(code)) {
+      ack?.({ ok: false, error: "MATCH_NOT_FOUND" });
+      return;
+    }
+    matchEngine.emitStateToSocket(code, socket);
+    ack?.({ ok: true });
+  });
+
+  /** Play again with the same opponent in the same room. */
+  socket.on("match:rematch", (payload, ack) => {
+    const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
+    const playerId = String(payload?.playerId || socket.data.playerId || "").trim();
+
+    if (!code || !playerId) {
+      ack?.({ ok: false, error: "INVALID_PAYLOAD" });
+      return;
+    }
+
+    const room = getRoom(code);
+    if (!room) {
+      ack?.({ ok: false, error: "ROOM_NOT_FOUND", message: "Room not found or has expired." });
+      return;
+    }
+
+    ack?.(matchEngine.requestRematch(code, playerId, room));
+  });
+
+  /** Player intentionally leaves the room/match. */
+  socket.on("room:leave", (payload, ack) => {
+    const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
+    const playerId = String(payload?.playerId || socket.data.playerId || "").trim();
+
+    if (!code || !playerId) {
+      ack?.({ ok: true });
+      return;
+    }
+
+    const room = getRoom(code);
+    if (room) {
+      matchEngine.forfeitMatch(code, playerId);
+      matchEngine.deleteMatch(code);
+      deleteRoom(code);
+      socket.to(code).emit("room:closed", { roomId: code, reason: "player_left" });
+    }
+
+    socket.leave(code);
+    socket.data.roomCode = null;
+    ack?.({ ok: true });
   });
 
   socket.on("disconnect", () => {
@@ -552,12 +659,15 @@ io.on("connection", (socket) => {
       return;
     }
 
+    // Pause the match (if any) so no balls are lost while the player is away.
+    matchEngine.handlePlayerDisconnected(code, player.id);
+
     io.to(code).emit("room:player_disconnected", {
       roomId: code,
       playerId: player.id,
       playerName: player.name,
       permanent: false,
-      graceMs: config.RECONNECT_GRACE_MS
+      graceMs: room.status === "playing" ? config.MATCH_RECONNECT_GRACE_MS : config.RECONNECT_GRACE_MS
     });
 
     emitRoomState(room);
