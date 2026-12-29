@@ -355,6 +355,21 @@ function markPlaying(room) {
   }
 }
 
+/**
+ * Clears the guest seat and returns the room to a host-only lobby so the
+ * creator can invite again without opening a new room code.
+ */
+function removeGuestAndReset(room) {
+  if (room.guest) {
+    clearDisconnectTimer(room.guest);
+  }
+  room.guestId = null;
+  room.guest = null;
+  room.status = "waiting";
+  room.playingStartedAt = null;
+  room.firstBattingPlayerId = null;
+}
+
 function getPlayerById(room, playerId) {
   if (room.host.id === playerId) {
     return room.host;
@@ -376,6 +391,7 @@ module.exports = {
   detachSocket,
   deleteRoom,
   markPlaying,
+  removeGuestAndReset,
   publicRoomState,
   getPlayerById,
   scheduleRoomCleanup,

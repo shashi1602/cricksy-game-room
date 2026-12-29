@@ -12,6 +12,7 @@ const {
   detachSocket,
   deleteRoom,
   markPlaying,
+  removeGuestAndReset,
   publicRoomState,
   scheduleRoomCleanup,
   isRoomReady
@@ -24,6 +25,7 @@ const {
   setSystemMatchCallback
 } = require("./tournamentQueue");
 const matchEngine = require("./matchEngine");
+const { createAdminRouter } = require("./adminApi");
 
 const app = express();
 const server = http.createServer(app);
@@ -39,6 +41,8 @@ matchEngine.initMatchEngine(io);
 
 app.use(cors());
 app.use(express.json());
+
+app.use("/api/admin", createAdminRouter());
 
 /** ── Android App Links verification ─────────────────────────────────────── */
 app.get("/.well-known/assetlinks.json", (_req, res) => {
@@ -132,17 +136,34 @@ function appStoreUrl() {
   return `https://apps.apple.com/app/id${config.IOS_APP_STORE_ID}`;
 }
 
+function hasIosStoreId() {
+  return Boolean(config.IOS_APP_STORE_ID && config.IOS_APP_STORE_ID !== "REPLACE_WITH_APP_STORE_ID");
+}
+
+function androidIntentUrl(code) {
+  const fallback = encodeURIComponent(playStoreUrl(code));
+  return (
+    `intent://join?code=${encodeURIComponent(code)}` +
+    `#Intent;scheme=flickcricket;package=${config.ANDROID_PACKAGE}` +
+    `;S.browser_fallback_url=${fallback};end`
+  );
+}
+
 function renderJoinFallbackPage(code, userAgent) {
   const android = isAndroid(userAgent);
   const ios = isIOS(userAgent);
-  const storeUrl = android ? playStoreUrl(code) : ios ? appStoreUrl() : null;
-  const storeLabel = android ? "Google Play" : ios ? "App Store" : "Download";
+  const playUrl = playStoreUrl(code);
+  const storeUrl = android ? playUrl : ios && hasIosStoreId() ? appStoreUrl() : null;
+  const storeLabel = android ? "Google Play" : "App Store";
+  const intentUrl = androidIntentUrl(code);
+  const schemeUrl = `flickcricket://join?code=${encodeURIComponent(code)}`;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${hasIosStoreId() ? `<meta name="apple-itunes-app" content="app-id=${config.IOS_APP_STORE_ID}, app-argument=https://${config.APP_DOMAIN}/join?code=${code}" />` : ""}
   <title>Join ${config.GAME_NAME}</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -197,41 +218,67 @@ function renderJoinFallbackPage(code, userAgent) {
 <body>
   <div class="card">
     <h1>Join ${config.GAME_NAME}</h1>
-    <p>A friend invited you to play! Install the app, then enter this room code:</p>
+    <p id="subtitle">A friend invited you to play! Opening the app…</p>
     <div class="code" id="roomCode">${code}</div>
     <button class="copy-btn" id="copyBtn">Copy Room Code</button>
-    <p class="copied" id="copiedMsg">Copied to clipboard!</p>
+    <p class="copied" id="copiedMsg">Copied — install ${config.GAME_NAME} and open the app to join automatically.</p>
     ${storeUrl ? `<a class="btn store-btn" id="storeBtn" href="${storeUrl}">Get on ${storeLabel}</a>` : ""}
-    <p class="hint">${
-      ios
-        ? "On iOS, copy the room code above before installing — it will be waiting for you in the app."
-        : android
-          ? "Your room code is preserved via the Play Store install link."
+    <p class="hint" id="hint">${
+      android
+        ? "After install, open the app — you’ll join this room automatically."
+        : ios
+          ? "After install, open the app — your room code is saved on the clipboard."
           : "Open this link on your phone to install the app."
     }</p>
   </div>
   <script>
     const code = ${JSON.stringify(code)};
-    const copyBtn = document.getElementById("copyBtn");
-    const copiedMsg = document.getElementById("copiedMsg");
-    copyBtn.addEventListener("click", async () => {
+    const isAndroid = ${android ? "true" : "false"};
+    const isIOS = ${ios ? "true" : "false"};
+    const playUrl = ${JSON.stringify(playUrl)};
+    const storeUrl = ${JSON.stringify(storeUrl)};
+    const intentUrl = ${JSON.stringify(intentUrl)};
+    const schemeUrl = ${JSON.stringify(schemeUrl)};
+    const token = "cricksy_room:" + code;
+
+    async function copyRoomCode() {
       try {
-        await navigator.clipboard.writeText(code);
-        copiedMsg.style.display = "block";
+        await navigator.clipboard.writeText(token);
       } catch {
-        const ta = document.createElement("textarea");
-        ta.value = code;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-        copiedMsg.style.display = "block";
+        try {
+          await navigator.clipboard.writeText(code);
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = token;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
       }
-    });
-    ${storeUrl && ios ? `setTimeout(() => { window.location.href = ${JSON.stringify(storeUrl)}; }, 4000);` : ""}
-    ${storeUrl && android ? `document.getElementById("storeBtn")?.addEventListener("click", () => {
-      setTimeout(() => { window.location.href = ${JSON.stringify(storeUrl)}; }, 100);
-    });` : ""}
+      document.getElementById("copiedMsg").style.display = "block";
+    }
+
+    document.getElementById("copyBtn").addEventListener("click", () => { void copyRoomCode(); });
+    void copyRoomCode();
+
+    if (isAndroid) {
+      window.location.href = intentUrl;
+      setTimeout(() => {
+        if (!document.hidden) {
+          window.location.href = playUrl;
+        }
+      }, 1800);
+    } else if (isIOS && storeUrl) {
+      window.location.href = schemeUrl;
+      setTimeout(() => {
+        if (!document.hidden) {
+          window.location.href = storeUrl;
+        }
+      }, 1600);
+    } else if (isIOS) {
+      window.location.href = schemeUrl;
+    }
   </script>
 </body>
 </html>`;
@@ -243,26 +290,13 @@ app.get("/join", (req, res) => {
   const userAgent = req.get("user-agent") || "";
 
   if (!code || code.length !== config.ROOM_CODE_LENGTH) {
+    // Also accept /join/CODE style via Express if routed here with query missing.
     res.status(400).send("Invalid or missing room code.");
     return;
   }
 
-  const room = getRoom(code);
-  if (!room) {
-    res.status(404).send(renderJoinFallbackPage(code, userAgent));
-    return;
-  }
-
-  if (isAndroid(userAgent)) {
-    res.redirect(302, playStoreUrl(code));
-    return;
-  }
-
-  if (isIOS(userAgent)) {
-    res.send(renderJoinFallbackPage(code, userAgent));
-    return;
-  }
-
+  // Always serve the smart landing page — it tries the installed app first,
+  // then falls back to Play/App Store with deferred join data.
   res.send(renderJoinFallbackPage(code, userAgent));
 });
 
@@ -397,22 +431,74 @@ function emitRoomState(room) {
   io.to(room.roomId).emit("room:state", publicRoomState(room));
 }
 
-function handleGraceExpired(room, player) {
+function isMatchInProgress(roomId) {
+  const match = matchEngine.getMatch(roomId);
+  return Boolean(match && match.status !== "finished");
+}
+
+/**
+ * Host owns the room: only host departure (or TTL) destroys it.
+ * Guest departure frees the seat so the host can invite again.
+ */
+function releasePlayerFromRoom(room, playerId, options = {}) {
   const code = room.roomId;
+  const isHost = room.hostId === playerId;
+  const player =
+    room.host.id === playerId ? room.host : room.guest?.id === playerId ? room.guest : null;
+  const reason = options.reason || (isHost ? "host_closed" : "player_left");
+
+  if (player) {
+    clearPlayerSocketBinding(player);
+  }
+
   io.to(code).emit("room:player_disconnected", {
     roomId: code,
-    playerId: player.id,
-    playerName: player.name,
+    playerId,
+    playerName: player?.name ?? "Opponent",
     permanent: true
   });
 
-  // If a match is in progress the remaining player wins by forfeit; the
-  // finished snapshot is broadcast before the room closes.
-  matchEngine.forfeitMatch(code, player.id);
-  matchEngine.deleteMatch(code);
+  if (isHost) {
+    if (isMatchInProgress(code)) {
+      matchEngine.forfeitMatch(code, playerId);
+    }
+    matchEngine.deleteMatch(code);
+    io.to(code).emit("room:closed", { roomId: code, reason });
+    deleteRoom(code);
+    return { closed: true, reason };
+  }
 
-  deleteRoom(code);
-  io.to(code).emit("room:closed", { roomId: code, reason: "player_left" });
+  // Guest left — keep the room open for the host.
+  if (matchEngine.getMatch(code)) {
+    // Mark disconnected in the finished snapshot so rematch is disabled.
+    matchEngine.handlePlayerDisconnected(code, playerId);
+  }
+  if (isMatchInProgress(code)) {
+    matchEngine.forfeitMatch(code, playerId);
+  }
+  matchEngine.deleteMatch(code);
+  removeGuestAndReset(room);
+  emitRoomState(room);
+  return { closed: false, reason };
+}
+
+function clearPlayerSocketBinding(player) {
+  if (player.disconnectTimer) {
+    clearTimeout(player.disconnectTimer);
+    player.disconnectTimer = null;
+  }
+  player.socketId = null;
+  player.connected = false;
+}
+
+function handleGraceExpired(room, player) {
+  // Room may already have been closed (host left, TTL, etc.).
+  if (!getRoom(room.roomId)) {
+    return;
+  }
+  releasePlayerFromRoom(room, player.id, {
+    reason: player.id === room.hostId ? "host_left" : "player_left"
+  });
 }
 
 setSystemMatchCallback(({ room, hostEntry }) => {
@@ -613,7 +699,7 @@ io.on("connection", (socket) => {
     ack?.(matchEngine.requestRematch(code, playerId, room));
   });
 
-  /** Player intentionally leaves the room/match. */
+  /** Player intentionally leaves. Host close destroys the room; guest leave frees the seat. */
   socket.on("room:leave", (payload, ack) => {
     const code = String(payload?.roomCode || socket.data.roomCode || "").toUpperCase().trim();
     const playerId = String(payload?.playerId || socket.data.playerId || "").trim();
@@ -624,11 +710,10 @@ io.on("connection", (socket) => {
     }
 
     const room = getRoom(code);
-    if (room) {
-      matchEngine.forfeitMatch(code, playerId);
-      matchEngine.deleteMatch(code);
-      deleteRoom(code);
-      socket.to(code).emit("room:closed", { roomId: code, reason: "player_left" });
+    if (room && (room.hostId === playerId || room.guestId === playerId)) {
+      releasePlayerFromRoom(room, playerId, {
+        reason: room.hostId === playerId ? "host_closed" : "player_left"
+      });
     }
 
     socket.leave(code);

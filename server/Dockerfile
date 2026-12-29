@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY config.js index.js roomManager.js tournamentQueue.js systemPlayers.js ./
+COPY config.js index.js adminApi.js roomManager.js tournamentQueue.js systemPlayers.js ./
 
 ENV PORT=8080
 EXPOSE 8080
